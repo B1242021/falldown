@@ -1,0 +1,488 @@
+Metadata-Version: 2.4
+Name: falldown-cascade
+Version: 0.1.0
+Summary: Bbox-first fall detection cascade with PoseC3D verification, person gate, and webhook alerts
+Author-email: newtv-ai <267045021+newtv-ai@users.noreply.github.com>
+License: MIT
+Project-URL: Homepage, https://github.com/newtv-ai/falldown-cascade
+Project-URL: Issues, https://github.com/newtv-ai/falldown-cascade/issues
+Project-URL: Source, https://github.com/newtv-ai/falldown-cascade
+Keywords: fall-detection,yolo,posec3d,elderly-care,computer-vision,webhook
+Classifier: Development Status :: 3 - Alpha
+Classifier: License :: OSI Approved :: MIT License
+Classifier: Programming Language :: Python :: 3.10
+Classifier: Programming Language :: Python :: 3.11
+Classifier: Programming Language :: Python :: 3.12
+Classifier: Topic :: Scientific/Engineering :: Image Recognition
+Requires-Python: >=3.10
+Description-Content-Type: text/markdown
+License-File: LICENSE
+Requires-Dist: ultralytics>=8.4.0
+Requires-Dist: torch>=2.0
+Requires-Dist: numpy>=1.24
+Requires-Dist: opencv-python>=4.8
+Provides-Extra: ui
+Requires-Dist: gradio>=4.0; extra == "ui"
+Requires-Dist: yt-dlp>=2024.8.1; extra == "ui"
+Requires-Dist: pyyaml>=6.0; extra == "ui"
+Provides-Extra: posec3d
+Requires-Dist: mmaction2<2,>=1.2; extra == "posec3d"
+Requires-Dist: mmcv-lite>=2.0; extra == "posec3d"
+Requires-Dist: importlib_metadata; extra == "posec3d"
+Provides-Extra: dev
+Requires-Dist: pytest>=7; extra == "dev"
+Requires-Dist: ruff>=0.5; extra == "dev"
+Dynamic: license-file
+
+# falldown-cascade
+
+**English** | [简体中文](README.zh.md)
+
+> Bbox-first fall detection + PoseC3D temporal verification + kinematic signals. Designed for elderly home care and CCTV monitoring.
+
+For phone/PWA alarm delivery, pair this project with [newtv-ai/switchboard](https://github.com/newtv-ai/switchboard), a companion webhook receiver that can forward fall alarms to your mobile device.
+
+**Status**: alpha (0.1.0) — API not yet stable.
+
+## Design
+
+Not another "YOLO + LSTM" paper reproduction. The pipeline is:
+
+1. **Bbox detector as primary signal** — runs YOLO fall detector (`falldown.pt`) every frame; a hit starts tracking
+2. **IoU cross-frame linking** — no external tracker dependency
+3. **Stillness confirmation** — bbox center must stay below a displacement threshold for N consecutive frames
+4. **Person gate** — before an alarm is emitted, the candidate fall box is cropped and checked with a lightweight COCO person detector. Non-person false positives are suppressed.
+5. **Retroactive PoseC3D temporal verification (FP filter only)** —
+   - Triggers **once** when a bbox track first fires, covering the **past ~1s** of buffered raw frames
+   - Runs YOLO-Pose + PoseC3D only on the tracked person (crop mode)
+   - **Strong PoseC3D evidence overrides kin_spike**: high-confidence non-Fall or fall_prob < veto_floor → downgrade (suppresses "sitting on sofa" type FP); weak evidence defers to kin_spike to protect TP
+6. **Kinematic signals** — detects "vertical impact" (peak vy) and "aspect ratio flip" (standing→lying) as strong TP evidence
+
+## Benchmark
+
+These numbers are from local validation sets and are provided as orientation for the default cascade behavior.
+
+**20-video temporal benchmark (2026-04-22)**
+
+| Mode | TP | FP | TP Preserved | FP Filtered | Precision |
+|---|---|---|---|---|---|
+| bbox-only | 10 | 17 | — | — | 37% |
+| **PoseC3D (default)** | **10** | **7** | **100%** | **59%** | **59%** |
+
+**Temporal classifier: PoseC3D** (MMAction2 NTU60 pretrained, 93.6% top-1).
+
+**BBox model replacement smoke test (15 videos, 2026-06-05)**: on 10 non-fall clips + 5 fall clips from the local UR Fall / YouTube bench set, the current `falldown.pt` reduced raw non-fall bbox hits at `conf >= 0.25` from `18` to `1` compared with the previous HEAD weight, while bbox-only cascade alarms stayed at `NEG=0` and `POS=7`.
+
+---
+
+# Deployment
+
+How you deploy depends on how you use it:
+
+- **As a Python library / CLI** — only needs the pip install + model weights. **No go2rtc.**
+- **As the Gradio multi-stream monitoring UI** — additionally needs **go2rtc** (the streaming backend for live previews). The one-click scripts set this up for you.
+
+## 1. Install
+
+From a source checkout:
+
+```bash
+git clone https://github.com/newtv-ai/falldown-cascade.git
+cd falldown-cascade
+python -m venv .venv
+# Linux/macOS:
+source .venv/bin/activate
+# Windows PowerShell:
+# .\.venv\Scripts\Activate.ps1
+pip install -e ".[ui,posec3d]"
+```
+
+Or install the package and provide model weights separately:
+
+```bash
+pip install falldown-cascade                    # core library
+pip install falldown-cascade[ui]                # + Gradio UI
+pip install falldown-cascade[posec3d]           # + PoseC3D temporal classifier (recommended)
+pip install falldown-cascade[ui,posec3d]        # everything
+```
+
+## 2. Model Weights
+
+Source checkouts include the runtime weights under `models/`. For package installs or custom deployments, provide the same files in a model directory, pass an absolute `--model` path, or set `FALLDOWN_CASCADE_MODEL_DIR=/path/to/models`. The resolver also checks `./models/` and the current working directory.
+
+| Weight | How to Get |
+|---|---|
+| `models/falldown.pt` | YOLO bbox fall detector |
+| `models/yolo11n.pt` | COCO person detector used by the person gate |
+| `models/yolo26n-pose.pt` | YOLO pose keypoint extractor used by PoseC3D |
+| `models/posec3d_ntu60_xsub_kpt.pth` | PoseC3D NTU60 skeleton action classifier |
+
+## 3. mmaction2 on Windows
+
+```bash
+pip install "mmaction2>=1.2,<2" mmcv-lite importlib_metadata
+```
+
+Use `mmcv-lite` (not `mmcv` — the full version requires CUDA compilation, which this project doesn't need). The `MultiScaleDeformableAttention` warning at startup is harmless — PoseC3D doesn't use that code path.
+
+Known compatibility patches (handled automatically in `posec3d.py`):
+- `transformers 4.40+` moved symbols that mmaction 1.2 still imports from old locations
+- `NumPy 2.x` removed `np.Inf`
+- mmaction 1.2's `localizers/multimodal` subpackages have broken imports
+
+## 4. go2rtc (streaming backend for the monitoring UI)
+
+The multi-stream monitoring tab delegates all RTSP→WebRTC transcoding to **go2rtc** so the browser plays sub-second WebRTC instead of Gradio's choppy ~1fps JPEG polling. (The Python library, CLI, and single-shot detection tab do **not** need go2rtc.)
+
+**At startup the UI probes the go2rtc HTTP API at `:1984`** — it issues `GET /api/streams` and validates the JSON, so it confirms the endpoint is *really* go2rtc rather than just seeing a busy port — and decides:
+
+| Situation | Mode | Behavior |
+|---|---|---|
+| API responds | **shared** | Reuse the running go2rtc — zero conflict with your other go2rtc / Frigate instance. |
+| API silent, port free, binary on `PATH` | **spawn** | Launch go2rtc as a detached background process. It survives the UI window closing (so the next launch reuses it) and is cleaned up on a normal UI exit. |
+| API silent, port held by something else, or binary missing | **error** | The UI shows a clear message instead of failing silently. |
+
+**Getting the go2rtc binary** — any one of:
+
+- **Automatic** (recommended): `run.sh` / `run.bat` download the right build for your OS/arch into `~/.falldown_cascade/bin/` on first launch. You can also run it standalone: `python -m falldown_cascade.setup_go2rtc`.
+- **Manual**: download from [go2rtc releases](https://github.com/AlexxIT/go2rtc/releases), put it on `PATH` (or set `go2rtc.binary` to an absolute path in config).
+- **Bring your own**: already running go2rtc (Docker / NAS / another project)? The UI auto-detects and shares it — nothing to install.
+
+**Config** (`~/.falldown_cascade/config.yaml`, `go2rtc:` section — all optional, shown with defaults):
+
+```yaml
+go2rtc:
+  host: 127.0.0.1
+  api_port: 1984
+  rtsp_port: 8554
+  binary: go2rtc       # name on PATH, or absolute path
+  auto_start: true     # false = share-only: error out if no go2rtc is already running
+```
+
+## 5. Launch the UI
+
+**One-click** — `run.sh` (Linux/macOS) / `run.bat` (Windows). Each picks a Python (preferring a local `.venv`), ensures go2rtc is available (auto-downloads if missing), then starts the UI. Re-running first terminates any previous instance holding the UI port — its launch window closes with it — while go2rtc is left untouched (reused if already running). Extra args pass through to `python -m falldown_cascade.ui`.
+
+```bash
+./run.sh                  # Linux / macOS
+./run.sh --host 0.0.0.0   # expose to LAN / Tailscale
+./run.sh --port 8080
+```
+
+```bat
+run.bat                   :: Windows
+run.bat --host 0.0.0.0
+```
+
+**Manual**:
+
+```bash
+python -m falldown_cascade.ui                 # → http://localhost:7860
+python -m falldown_cascade.ui --host 0.0.0.0  # LAN / Tailscale
+python -m falldown_cascade.ui --port 8080
+python -m falldown_cascade.ui --config /path/to/config.yaml
+```
+
+Runtime state lives under `~/.falldown_cascade/` (`config.yaml`, `go2rtc.yaml`, the downloaded binary). Alarm screenshots/clips default under the cache dir — point the output path off your system drive for 24/7 runs (set it in the UI, see [Usage](#gradio-ui)).
+
+---
+
+# Usage
+
+## Python API (recommended)
+
+```python
+from falldown_cascade import FallCascade, YoloPoseProvider, PoseC3DClassifier
+
+cascade = FallCascade(
+    pose_kpts_provider=YoloPoseProvider(),
+    stgcn_classifier=PoseC3DClassifier(),
+)
+events = cascade.process_video("input.mp4")
+for ev in events:
+    if ev.is_alarm:
+        print(f"ALARM @ {ev.timestamp:.2f}s frame={ev.frame_idx}")
+```
+
+## Streaming Mode
+
+```python
+cascade = FallCascade(...)
+for frame in your_video_loop():
+    events = cascade.update_frame(frame, frame_idx, timestamp)
+    for ev in events:
+        if ev.is_alarm:
+            trigger_alert(ev)
+```
+
+## CLI
+
+```bash
+falldown-cli detect input.mp4 -o annotated.mp4            # local video → annotated copy
+falldown-cli stream --source rtsp://user:pwd@ip:554/path  # live RTSP/RTMP stream
+falldown-cli stream --source 0                            # local webcam
+```
+
+Both subcommands accept the detection params as flags (`--bbox-conf`, `--streak`, `--stillness`, `--motion`, …); see `falldown-cli detect -h` / `falldown-cli stream -h`.
+
+## Gradio UI
+
+Launch it (see [Deployment](#5-launch-the-ui)), open http://localhost:7860 — two independent tabs:
+
+- **Detection** (single-shot): drag-drop a video/image, paste a frame, or type a source (`0` webcam, `rtsp://…`, `http://…` via yt-dlp, or a local path). Outputs: live annotated preview, auto-captured alarm screenshots, and 2s alarm replay clips. Sliders apply to this run only.
+- **Monitoring** (24/7 multi-stream): add N cameras (name + RTSP/USB index/file source), pick a grid layout (2×3 / 3×4 / 4×5 / 1+5); each stream runs its own detection thread sharing one model singleton. Previews are go2rtc WebRTC (sub-second). One global parameter set. Cameras persist in `config.yaml`; set the output dir off your system drive before long runs.
+
+The UI's built-in **Help** tab carries the full operating manual.
+
+## Parameters
+
+### 1. Bbox Trigger
+
+| Parameter | Default | Purpose |
+|---|---|---|
+| `bbox_conf` | 0.25 | YOLO confidence threshold (low = high recall) |
+| `bbox_streak` | 5 | Must hit N consecutive frames to proceed |
+| `link_iou` | 0.3 | IoU threshold for cross-frame bbox linking |
+| `track_timeout` | 30 | Drop track after N frames without detection |
+
+### 2. Stillness Confirmation
+
+| Parameter | Default | Purpose |
+|---|---|---|
+| `stillness_frames` | 25 | Must stay still for N frames (~1s @25fps) |
+| `motion_threshold` | 0.10 | "Significant motion" = bbox center displacement / diagonal |
+| `alarm_cooldown` | 250 | Same-track alarm cooldown (~10s @25fps) |
+
+### 3. Kinematic Signals (TP evidence)
+
+| Parameter | Default | Purpose |
+|---|---|---|
+| `kin_vy_max_spike` | 0.10 | Peak single-frame vertical drop / bbox height |
+| `kin_ar_flip` | 0.50 | Aspect ratio flip (h/w decrease from baseline) |
+| `kin_ay_spike` | 0.01 | Peak vertical acceleration / bbox height per frame² |
+
+### 4. Person Gate
+
+The person gate is enabled by default. It runs only when a fall candidate is close to becoming an alarm, crops the candidate box with padding, and asks a small COCO detector whether the crop contains a person. Positive results are cached per track; negative results are rechecked periodically so a single missed person detection does not permanently suppress a real fall.
+
+| Parameter | Default | Purpose |
+|---|---|---|
+| `enable_person_gate` | `True` | Suppress fall boxes that do not contain a detected person |
+| `person_model` | `yolo11n.pt` | COCO person detector used for the gate |
+| `person_gate_conf` | 0.20 | Person confidence threshold inside the crop |
+| `person_gate_pad` | 0.25 | Padding ratio around the fall box before person detection |
+
+The first gate hit may pay the model-load cost; warm crop checks are lightweight and only happen on fall candidates, not every frame.
+
+### 5. PoseC3D Layer (FP filter — experimental)
+
+> **Note**: The built-in `PoseC3DClassifier` uses MMAction2's **NTU60 general action classification** weights (60 classes). It is not a specialized fall-vs-ADL binary classifier — FP suppression on edge cases (sofa lying, bending) is limited.
+>
+> For production use, consider fine-tuning a binary head on fall-specific datasets (OmniFall / UP-Fall / Le2i / GMDCSA-24) and plugging it in via the `TemporalClassifier` Protocol (see [Extension Interface](#extension-interface)).
+
+| Parameter | Default | Purpose |
+|---|---|---|
+| `stgcn_classifier` | `None` | Any `TemporalClassifier` Protocol object enables temporal filtering |
+| `pose_kpts_provider` | `None` | Pass `YoloPoseProvider()` to enable pose extraction |
+| `stgcn_downgrade_min_conf` | 0.3 | Minimum confidence for soft downgrade |
+| `stgcn_fall_prob_veto_floor` | 0.005 | If "Fall Down" probability < this, unconditional downgrade |
+
+### 6. Geometric Confirmation
+
+Suppresses "already lying when detection starts" FP — real falls must have a prior upright frame.
+
+| Parameter | Default | Purpose |
+|---|---|---|
+| `geom_require_seen_upright` | `False` | Require track history to contain an upright frame (h/w ≥ thresh) |
+| `geom_upright_ar_thresh` | 1.2 | h/w ratio threshold for "upright" |
+
+### 7. TTR Micro-Movement Observation (experimental)
+
+Post-stillness observation window that monitors end-joint (wrist/ankle) micro-movement to distinguish deliberate rest from post-fall distress.
+
+| Parameter | Default | Purpose |
+|---|---|---|
+| `observation_window` | 0 | Observation frames after stillness gate (0 = disabled) |
+| `ttr_micro_threshold` | 0.04 | Mean end-joint displacement / bbox height. Below = suppress (deliberate rest) |
+
+Bypassed automatically when kinematic spike is present (confirmed fall impact).
+
+### Decision Flow
+
+```
+bbox hit → IoU link → streak ≥ 5 → still ≥ 25 frames → ready!
+
+if PoseC3D high-confidence non-Fall (≥ 0.6) or fall_prob < 0.005:
+    downgrade                          # strong PoseC3D evidence, overrides kin_spike
+elif kin_spike (vy or ar_flip exceeded):
+    keep alarm                         # strong TP signal
+elif no PoseC3D vote (buffer not full):
+    keep alarm                         # trust bbox
+elif PoseC3D non-Fall with conf ≥ 0.3:
+    downgrade                          # soft downgrade
+else:
+    keep alarm                         # conservative default
+
+if person gate enabled and crop has no person:
+    suppress                            # filters non-person false positives
+
+if TTR enabled and no kin_spike:
+    observe micro-movement → suppress if too still (deliberate rest)
+```
+
+## Alarm Notifications
+
+The library does **not** send SMS, push notifications, or emails itself. It only emits `FallEvent` objects with `is_alarm = True` and (optionally) hands them off to a `Notifier` you provide. This keeps the detector decoupled from any specific delivery channel.
+
+### Built-in: HTTP webhook
+
+For self-hosted setups, point the cascade at a URL — every alarm is POSTed as JSON in a background daemon thread (non-blocking). Recommended receiver: [newtv-ai/switchboard](https://github.com/newtv-ai/switchboard), which can receive the webhook and forward the alert to your phone/PWA.
+
+```python
+from falldown_cascade import FallCascade, WebhookNotifier, YoloPoseProvider, PoseC3DClassifier
+
+cascade = FallCascade(
+    pose_kpts_provider=YoloPoseProvider(),
+    stgcn_classifier=PoseC3DClassifier(),
+    notifier=WebhookNotifier(
+        url="http://127.0.0.1:8787/api/alarm",
+        secret="shared-hmac-secret",  # optional; receiver verifies X-Falldown-Signature
+    ),
+)
+cascade.process_video("input.mp4")
+```
+
+Payload:
+
+```json
+{
+  "event": "fall_alarm",
+  "timestamp": 12.32,
+  "frame_idx": 308,
+  "track_id": 3,
+  "bbox": [410.5, 220.1, 580.0, 470.8],
+  "bbox_confidence": 0.87,
+  "stgcn_action": "Non-Fall",
+  "stgcn_fall_prob": 0.04,
+  "source": "falldown-cascade/0.1.0"
+}
+```
+
+With `secret` set, the request carries `X-Falldown-Signature: sha256=<hex>` — receivers should verify before trusting the payload.
+
+### Custom notifier
+
+Implement the `Notifier` Protocol (just one method) and pass any object:
+
+```python
+from falldown_cascade import FallCascade, Notifier, FallEvent
+
+class DingTalkNotifier:
+    def notify(self, event: FallEvent) -> None:
+        send_to_dingtalk_robot(f"Fall @ {event.timestamp:.1f}s")
+
+cascade = FallCascade(..., notifier=DingTalkNotifier())
+```
+
+Guidelines: `notify()` runs on the main pipeline thread, so it should return quickly (do network I/O in a daemon thread, as `WebhookNotifier` does). Cascade catches exceptions, but raising still pollutes logs.
+
+## Extension Interface
+
+`FallCascade(stgcn_classifier=...)` accepts any object satisfying the `TemporalClassifier` Protocol, allowing you to replace the built-in PoseC3D with your own fall classifier:
+
+```python
+import numpy as np
+from falldown_cascade import FallCascade, YoloPoseProvider
+
+class MyFallClassifier:
+    window_size = 30
+
+    def classify_sequence(self, keypoints_seq: np.ndarray, frame_size: tuple[int, int]) -> dict:
+        p_fall = my_model_predict(keypoints_seq, frame_size)
+        return {
+            "action": "Fall Down" if p_fall > 0.5 else "Non-Fall",
+            "confidence": max(p_fall, 1 - p_fall),
+            "mature": True,
+            "probs": {"Fall Down": p_fall},
+        }
+
+cascade = FallCascade(
+    pose_kpts_provider=YoloPoseProvider(),
+    stgcn_classifier=MyFallClassifier(),
+)
+```
+
+Full Protocol definition: [`falldown_cascade/temporal.py`](falldown_cascade/temporal.py)
+
+---
+
+## Models
+
+| File | Purpose | Size | License |
+|---|---|---|---|
+| `models/falldown.pt` | YOLO bbox fall detector | 44 MB | AGPL-3.0 (Ultralytics derivative) |
+| `models/yolo11n.pt` | Person gate | 5 MB | AGPL-3.0 (Ultralytics) |
+| `models/yolo26n-pose.pt` | Keypoint extraction | 7.5 MB | AGPL-3.0 (Ultralytics) |
+| `models/posec3d_ntu60_xsub_kpt.pth` | PoseC3D action classifier | 8 MB | Apache-2.0 (MMAction2) |
+
+## Troubleshooting
+
+### Quick Health Check
+
+```bash
+python -c "from falldown_cascade.posec3d import PoseC3DClassifier; PoseC3DClassifier()._ensure_model()"
+# Expected: [PoseC3DClassifier] loaded
+```
+
+### PoseC3D ImportError
+
+The three known mmaction2 1.2 compatibility issues (transformers symbol moves, numpy 2.x `np.Inf` removal, broken subpackages) are **patched automatically** in `posec3d.py:_ensure_model()`. If you hit an unpatched error, please file an issue with the full traceback.
+
+Workaround — run without PoseC3D:
+```python
+cascade = FallCascade()  # bbox-only mode, no temporal classifier
+```
+
+### Video Processing Stops at a Frame
+
+Check the terminal for `Exception in thread` — usually a PoseC3D load failure or GPU OOM during retroactive classification.
+
+### Weight File Not Found
+
+```
+FileNotFoundError: PoseC3D 权重不存在: models/posec3d_ntu60_xsub_kpt.pth
+```
+
+For a source checkout, confirm the files are present under `models/`. For package installs, place the same files in `./models/`, pass an absolute `--model` path for `falldown.pt`, or set `FALLDOWN_CASCADE_MODEL_DIR`.
+
+### go2rtc Not Available / Previews Blank
+
+The UI shows the go2rtc error verbatim. Common cases:
+- **"binary not found"** — install go2rtc (run `python -m falldown_cascade.setup_go2rtc`, or use `run.sh`/`run.bat`), or set `go2rtc.binary` to an absolute path.
+- **"port occupied but not go2rtc"** — something else holds `:1984`; free it, or point your own go2rtc there and set `auto_start: false`.
+
+## Acknowledgments
+
+- PoseC3D: [MMAction2](https://github.com/open-mmlab/mmaction2) (Apache 2.0)
+- Test data: [UR Fall Detection Dataset](http://fenix.ur.edu.pl/mkepski/ds/uf.html) + [Pexels](https://www.pexels.com)
+
+## Companion Project
+
+For mobile alarm delivery, use [newtv-ai/switchboard](https://github.com/newtv-ai/switchboard) as the webhook receiver. It can relay fall alarms from this detector to a phone/PWA and let you jump back to the camera view.
+
+## License
+
+This project's code is released under the **MIT License** (see [LICENSE](LICENSE)).
+
+### Third-Party License Notice
+
+Runtime dependencies carry different licenses — evaluate before commercial deployment:
+
+| Dependency | License | Note |
+|---|---|---|
+| [Ultralytics YOLO](https://github.com/ultralytics/ultralytics) | **AGPL-3.0** | Network copyleft may apply to server-side deployments. Consider a commercial Ultralytics license. |
+| `falldown.pt` | AGPL-3.0 | Fine-tuned from Ultralytics upstream |
+| `yolo11n.pt`, `yolo26n-pose.pt` | AGPL-3.0 | Included in source checkouts under `models/` |
+| `posec3d_*.pth` | Apache-2.0 (MMAction2) | Compatible — retain upstream NOTICE |
+
+**Research / personal use**: MIT, no issues. **Commercial network services**: clear AGPL risk first (swap detector or buy commercial license).

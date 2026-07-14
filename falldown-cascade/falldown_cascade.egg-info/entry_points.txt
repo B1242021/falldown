@@ -1,0 +1,2 @@
+[console_scripts]
+falldown-cli = falldown_cascade.cli:main

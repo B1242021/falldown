@@ -1,0 +1,37 @@
+{
+  "video": "fallingvedio.mp4",
+  "frames": 340,
+  "alarm_count": 1,
+  "alarms": [
+    {
+      "frame_idx": 191,
+      "timestamp": 3.183333333333333,
+      "bbox": [
+        212.57916259765625,
+        856.6227416992188,
+        507.029296875,
+        1272.75244140625
+      ],
+      "bbox_confidence": 0.8495926856994629,
+      "bbox_streak": 61,
+      "stillness_frames": 60,
+      "is_alarm": true,
+      "track_id": 0,
+      "track_alarmed": true,
+      "stgcn_action": null,
+      "stgcn_confidence": 0.0,
+      "stgcn_fall_prob": 0.0,
+      "stgcn_downgraded": false,
+      "geom_suppressed": false,
+      "person_suppressed": false,
+      "kin_vy_max": 0.15316398625521252,
+      "kin_ar_flip": 0.07429226010605472,
+      "kin_cy_drop": 0.0,
+      "kin_has_spike": true,
+      "kin_ay_max": 0.18268909506440714,
+      "kin_slow_descent": false,
+      "ttr_suppressed": false,
+      "ttr_micro_energy": 0.0
+    }
+  ]
+}
